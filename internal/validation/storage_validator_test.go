@@ -264,3 +264,65 @@ func TestStorageValidator_isValidStorageSize(t *testing.T) {
 		})
 	}
 }
+
+func TestStorageValidator_ValidateUpdate(t *testing.T) {
+	validator := NewStorageValidator()
+
+	t.Run("allows storage expansion", func(t *testing.T) {
+		oldCluster := &neo4jv1alpha1.Neo4jEnterpriseCluster{
+			Spec: neo4jv1alpha1.Neo4jEnterpriseClusterSpec{
+				Storage: neo4jv1alpha1.StorageSpec{
+					ClassName: "standard",
+					Size:      "10Gi",
+				},
+			},
+		}
+		newCluster := oldCluster.DeepCopy()
+		newCluster.Spec.Storage.Size = "20Gi"
+
+		errs := validator.ValidateUpdate(oldCluster, newCluster)
+		assert.Empty(t, errs)
+	})
+
+	t.Run("rejects primary storage shrink", func(t *testing.T) {
+		oldCluster := &neo4jv1alpha1.Neo4jEnterpriseCluster{
+			Spec: neo4jv1alpha1.Neo4jEnterpriseClusterSpec{
+				Storage: neo4jv1alpha1.StorageSpec{
+					ClassName: "standard",
+					Size:      "20Gi",
+					BackupStorage: &neo4jv1alpha1.BackupStorageSpec{
+						ClassName: "standard",
+						Size:      "5Gi",
+					},
+				},
+			},
+		}
+		newCluster := oldCluster.DeepCopy()
+		newCluster.Spec.Storage.Size = "10Gi"
+
+		errs := validator.ValidateUpdate(oldCluster, newCluster)
+		assert.Len(t, errs, 1)
+		assert.Equal(t, "spec.storage.size", errs[0].Field)
+	})
+
+	t.Run("rejects backup storage shrink", func(t *testing.T) {
+		oldCluster := &neo4jv1alpha1.Neo4jEnterpriseCluster{
+			Spec: neo4jv1alpha1.Neo4jEnterpriseClusterSpec{
+				Storage: neo4jv1alpha1.StorageSpec{
+					ClassName: "standard",
+					Size:      "20Gi",
+					BackupStorage: &neo4jv1alpha1.BackupStorageSpec{
+						ClassName: "standard",
+						Size:      "50Gi",
+					},
+				},
+			},
+		}
+		newCluster := oldCluster.DeepCopy()
+		newCluster.Spec.Storage.BackupStorage.Size = "30Gi"
+
+		errs := validator.ValidateUpdate(oldCluster, newCluster)
+		assert.Len(t, errs, 1)
+		assert.Equal(t, "spec.storage.backupStorage.size", errs[0].Field)
+	})
+}

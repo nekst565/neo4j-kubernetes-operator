@@ -19,15 +19,18 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/time/rate"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -69,6 +72,8 @@ const (
 	ClusterFinalizer = "neo4j.neo4j.com/cluster-finalizer"
 	// DefaultAdminSecretName is the default name for admin credentials
 	DefaultAdminSecretName = "neo4j-admin-secret"
+	// BackupStorageVolume is the backup StatefulSet PVC template name.
+	BackupStorageVolume = "backup-storage"
 )
 
 //+kubebuilder:rbac:groups=neo4j.neo4j.com,resources=neo4jenterpriseclusters,verbs=get;list;watch;create;update;patch;delete
@@ -83,6 +88,7 @@ const (
 //+kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
 //+kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 //+kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;list;watch
 //+kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=endpoints,verbs=get;list;watch;create;update;patch;delete
 // Endpoints permission is CRITICAL for Neo4j Kubernetes discovery to resolve pod IPs behind services
@@ -387,6 +393,19 @@ func (r *Neo4jEnterpriseClusterReconciler) Reconcile(ctx context.Context, req ct
 		}
 	}
 
+	serverExpanded, err := r.reconcileStatefulSetStorageExpansion(ctx, cluster, serverStatefulSet, resources.DataVolume)
+	if err != nil {
+		logger.Error(err, "Failed to reconcile server StatefulSet storage expansion")
+		r.Recorder.Eventf(cluster, corev1.EventTypeWarning, EventReasonStorageExpansionFailed,
+			"Server storage expansion failed: %v", err)
+		_ = r.updateClusterStatus(ctx, cluster, "Failed", fmt.Sprintf("Server storage expansion failed: %v", err))
+		return ctrl.Result{RequeueAfter: r.RequeueAfter}, err
+	}
+	if serverExpanded {
+		_ = r.updateClusterStatus(ctx, cluster, "Expanding", "Storage expansion in progress")
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
+
 	if err := r.createOrUpdateResource(ctx, serverStatefulSet, cluster); err != nil {
 		logger.Error(err, "Failed to create server StatefulSet")
 		_ = r.updateClusterStatus(ctx, cluster, "Failed", fmt.Sprintf("Failed to create server StatefulSet: %v", err))
@@ -397,6 +416,18 @@ func (r *Neo4jEnterpriseClusterReconciler) Reconcile(ctx context.Context, req ct
 	if cluster.Spec.Backups != nil {
 		backupSts := resources.BuildBackupStatefulSet(cluster)
 		if backupSts != nil {
+			backupExpanded, err := r.reconcileStatefulSetStorageExpansion(ctx, cluster, backupSts, BackupStorageVolume)
+			if err != nil {
+				logger.Error(err, "Failed to reconcile backup StatefulSet storage expansion")
+				r.Recorder.Eventf(cluster, corev1.EventTypeWarning, EventReasonStorageExpansionFailed,
+					"Backup storage expansion failed: %v", err)
+				_ = r.updateClusterStatus(ctx, cluster, "Failed", fmt.Sprintf("Backup storage expansion failed: %v", err))
+				return ctrl.Result{RequeueAfter: r.RequeueAfter}, err
+			}
+			if backupExpanded {
+				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+			}
+
 			if err := r.createOrUpdateResource(ctx, backupSts, cluster); err != nil {
 				logger.Error(err, "Failed to create backup StatefulSet")
 				_ = r.updateClusterStatus(ctx, cluster, "Failed", fmt.Sprintf("Failed to create backup StatefulSet: %v", err))
@@ -533,6 +564,269 @@ func (r *Neo4jEnterpriseClusterReconciler) cleanupPVCs(ctx context.Context, clus
 	}
 
 	return nil
+}
+
+func (r *Neo4jEnterpriseClusterReconciler) reconcileStatefulSetStorageExpansion(
+	ctx context.Context,
+	cluster *neo4jv1alpha1.Neo4jEnterpriseCluster,
+	desiredStatefulSet *appsv1.StatefulSet,
+	volumeClaimName string,
+) (bool, error) {
+	logger := log.FromContext(ctx).WithValues(
+		"statefulSet", desiredStatefulSet.Name,
+		"namespace", desiredStatefulSet.Namespace,
+		"volume", volumeClaimName,
+	)
+
+	currentStatefulSet := &appsv1.StatefulSet{}
+	err := r.Get(ctx, types.NamespacedName{Name: desiredStatefulSet.Name, Namespace: desiredStatefulSet.Namespace}, currentStatefulSet)
+	if err != nil {
+		if errors.IsNotFound(err) {
+			logger.V(1).Info("StatefulSet not yet created, skipping storage expansion check")
+			return false, nil
+		}
+		return false, err
+	}
+
+	desiredSize, err := getVolumeClaimTemplateStorage(desiredStatefulSet, volumeClaimName)
+	if err != nil {
+		return false, err
+	}
+
+	currentSize, err := getVolumeClaimTemplateStorage(currentStatefulSet, volumeClaimName)
+	if err != nil {
+		return false, err
+	}
+
+	logger.V(1).Info("Comparing storage sizes",
+		"currentSize", currentSize.String(),
+		"desiredSize", desiredSize.String(),
+	)
+
+	if desiredSize.Cmp(currentSize) < 0 {
+		return false, fmt.Errorf("shrinking storage for StatefulSet %s volume %s from %s to %s is not supported", currentStatefulSet.Name, volumeClaimName, currentSize.String(), desiredSize.String())
+	}
+
+	if desiredSize.Cmp(currentSize) == 0 {
+		logger.V(1).Info("Storage size unchanged, no expansion needed")
+		return false, nil
+	}
+
+	logger.Info("Storage expansion detected, checking StorageClass",
+		"currentSize", currentSize.String(),
+		"desiredSize", desiredSize.String(),
+	)
+
+	if err := r.ensureStatefulSetStorageClassExpandable(ctx, currentStatefulSet, volumeClaimName); err != nil {
+		return false, err
+	}
+
+	r.Recorder.Eventf(cluster, corev1.EventTypeNormal, EventReasonStorageExpansionStarted,
+		"Expanding StatefulSet %s volume %s from %s to %s", currentStatefulSet.Name, volumeClaimName, currentSize.String(), desiredSize.String())
+
+	expandedPVCs, err := r.expandStatefulSetPVCs(ctx, currentStatefulSet, volumeClaimName, desiredSize)
+	if err != nil {
+		return false, err
+	}
+
+	logger.Info("PVC resize requests submitted, orphan-deleting StatefulSet for recreation",
+		"expandedPVCs", expandedPVCs,
+		"targetSize", desiredSize.String(),
+	)
+
+	if err := r.deleteStatefulSetWithOrphanPods(ctx, currentStatefulSet); err != nil {
+		return false, err
+	}
+
+	logger.Info("StatefulSet orphan-deleted; will be recreated on next reconcile with updated VolumeClaimTemplate",
+		"expandedPVCs", expandedPVCs,
+	)
+
+	r.Recorder.Eventf(cluster, corev1.EventTypeNormal, EventReasonStorageExpansionCompleted,
+		"Expanded %d PVC(s) for StatefulSet %s volume %s to %s and scheduled StatefulSet recreation", expandedPVCs, currentStatefulSet.Name, volumeClaimName, desiredSize.String())
+
+	return true, nil
+}
+
+func (r *Neo4jEnterpriseClusterReconciler) ensureStatefulSetStorageClassExpandable(
+	ctx context.Context,
+	statefulSet *appsv1.StatefulSet,
+	volumeClaimName string,
+) error {
+	logger := log.FromContext(ctx)
+
+	storageClassName, err := getVolumeClaimTemplateStorageClassName(statefulSet, volumeClaimName)
+	if err != nil {
+		return err
+	}
+
+	logger.V(1).Info("Checking StorageClass for volume expansion support",
+		"storageClass", storageClassName,
+		"statefulSet", statefulSet.Name,
+	)
+
+	storageClass := &storagev1.StorageClass{}
+	if err := r.Get(ctx, types.NamespacedName{Name: storageClassName}, storageClass); err != nil {
+		return fmt.Errorf("failed to get StorageClass %s for StatefulSet %s: %w", storageClassName, statefulSet.Name, err)
+	}
+
+	if storageClass.AllowVolumeExpansion == nil || !*storageClass.AllowVolumeExpansion {
+		return fmt.Errorf("StorageClass %s for StatefulSet %s does not allow volume expansion", storageClassName, statefulSet.Name)
+	}
+
+	logger.V(1).Info("StorageClass supports volume expansion", "storageClass", storageClassName)
+	return nil
+}
+
+func (r *Neo4jEnterpriseClusterReconciler) expandStatefulSetPVCs(
+	ctx context.Context,
+	statefulSet *appsv1.StatefulSet,
+	volumeClaimName string,
+	desiredSize resource.Quantity,
+) (int, error) {
+	logger := log.FromContext(ctx).WithValues(
+		"statefulSet", statefulSet.Name,
+		"volume", volumeClaimName,
+		"targetSize", desiredSize.String(),
+	)
+
+	pvcList := &corev1.PersistentVolumeClaimList{}
+
+	// Prefer label-based discovery (new clusters have neo4j.com/cluster label on PVCs).
+	// Fall back to name-prefix matching for legacy clusters whose PVCs pre-date the label.
+	if clusterVal, ok := statefulSet.Labels["neo4j.com/cluster"]; ok && clusterVal != "" {
+		labelSelector := client.MatchingLabels{"neo4j.com/cluster": clusterVal}
+		if volumeClaimName == BackupStorageVolume {
+			labelSelector["neo4j.com/role"] = "backup"
+		} else {
+			labelSelector["neo4j.com/role"] = "server"
+		}
+		logger.V(1).Info("Listing PVCs by label selector", "labels", labelSelector)
+		if err := r.List(ctx, pvcList, client.InNamespace(statefulSet.Namespace), labelSelector); err != nil {
+			return 0, fmt.Errorf("failed to list PVCs for StatefulSet %s by label: %w", statefulSet.Name, err)
+		}
+	}
+
+	// If label-based discovery found nothing (labels absent on legacy clusters), fall back
+	// to name-prefix + ordinal-suffix matching.  StatefulSet PVC names are deterministic:
+	//   {volumeClaimTemplateName}-{statefulSetName}-{ordinal}
+	// We verify the suffix is a non-negative integer to avoid false-positives when one
+	// cluster name is a prefix of another (e.g. "neo4j" vs "neo4j-extra": STS names
+	// "neo4j-server" and "neo4j-extra-server" share the prefix "data-neo4j-server-" only
+	// for the former, but "data-neo4j-extra-server-0" does NOT survive the ordinal check).
+	if len(pvcList.Items) == 0 {
+		pvcPrefix := volumeClaimName + "-" + statefulSet.Name + "-"
+		logger.V(1).Info("No labelled PVCs found; falling back to name-prefix + ordinal matching", "prefix", pvcPrefix)
+		allPVCs := &corev1.PersistentVolumeClaimList{}
+		if err := r.List(ctx, allPVCs, client.InNamespace(statefulSet.Namespace)); err != nil {
+			return 0, fmt.Errorf("failed to list PVCs in namespace %s: %w", statefulSet.Namespace, err)
+		}
+		for i := range allPVCs.Items {
+			name := allPVCs.Items[i].Name
+			if !strings.HasPrefix(name, pvcPrefix) {
+				continue
+			}
+			// The remaining suffix must be a valid ordinal (non-negative integer).
+			ordinal := strings.TrimPrefix(name, pvcPrefix)
+			if _, err := strconv.Atoi(ordinal); err != nil {
+				continue // not a StatefulSet ordinal — belongs to a different resource
+			}
+			pvcList.Items = append(pvcList.Items, allPVCs.Items[i])
+		}
+		logger.V(1).Info("Name-prefix + ordinal matched PVCs", "prefix", pvcPrefix, "count", len(pvcList.Items))
+	}
+
+	logger.V(1).Info("Found candidate PVCs", "count", len(pvcList.Items))
+	expandedPVCs := 0
+
+	for i := range pvcList.Items {
+		pvc := &pvcList.Items[i]
+
+		currentSize, found := pvc.Spec.Resources.Requests[corev1.ResourceStorage]
+		if !found {
+			return 0, fmt.Errorf("PVC %s does not declare storage requests", pvc.Name)
+		}
+
+		if desiredSize.Cmp(currentSize) < 0 {
+			return 0, fmt.Errorf("shrinking PVC %s from %s to %s is not supported", pvc.Name, currentSize.String(), desiredSize.String())
+		}
+
+		if desiredSize.Cmp(currentSize) == 0 {
+			continue
+		}
+
+		logger.Info("Patching PVC storage request",
+			"pvc", pvc.Name,
+			"currentSize", currentSize.String(),
+			"desiredSize", desiredSize.String(),
+		)
+		patch := client.MergeFrom(pvc.DeepCopy())
+		if pvc.Spec.Resources.Requests == nil {
+			pvc.Spec.Resources.Requests = corev1.ResourceList{}
+		}
+		pvc.Spec.Resources.Requests[corev1.ResourceStorage] = desiredSize.DeepCopy()
+		if err := r.Patch(ctx, pvc, patch); err != nil {
+			logger.Error(err, "Failed to patch PVC storage request", "pvc", pvc.Name)
+			return 0, fmt.Errorf("failed to patch PVC %s: %w", pvc.Name, err)
+		}
+		logger.Info("PVC storage request patched successfully", "pvc", pvc.Name)
+
+		expandedPVCs++
+	}
+
+	return expandedPVCs, nil
+}
+
+func (r *Neo4jEnterpriseClusterReconciler) deleteStatefulSetWithOrphanPods(ctx context.Context, statefulSet *appsv1.StatefulSet) error {
+	logger := log.FromContext(ctx)
+	logger.Info("Deleting StatefulSet with orphan propagation policy (pods will continue running)",
+		"statefulSet", statefulSet.Name,
+		"namespace", statefulSet.Namespace,
+	)
+
+	deletePropagation := metav1.DeletePropagationOrphan
+	if err := r.Delete(ctx, statefulSet, client.PropagationPolicy(deletePropagation)); err != nil {
+		logger.Error(err, "Failed to delete StatefulSet with orphan propagation", "statefulSet", statefulSet.Name)
+		return fmt.Errorf("failed to delete StatefulSet %s with orphan propagation: %w", statefulSet.Name, err)
+	}
+
+	logger.Info("StatefulSet deleted with orphan propagation; pods remain running",
+		"statefulSet", statefulSet.Name,
+	)
+	return nil
+}
+
+func getVolumeClaimTemplateStorage(statefulSet *appsv1.StatefulSet, volumeClaimName string) (resource.Quantity, error) {
+	for _, volumeClaimTemplate := range statefulSet.Spec.VolumeClaimTemplates {
+		if volumeClaimTemplate.Name != volumeClaimName {
+			continue
+		}
+
+		storageSize, found := volumeClaimTemplate.Spec.Resources.Requests[corev1.ResourceStorage]
+		if !found {
+			return resource.Quantity{}, fmt.Errorf("StatefulSet %s volume claim template %s is missing storage request", statefulSet.Name, volumeClaimName)
+		}
+
+		return storageSize, nil
+	}
+
+	return resource.Quantity{}, fmt.Errorf("StatefulSet %s does not define volume claim template %s", statefulSet.Name, volumeClaimName)
+}
+
+func getVolumeClaimTemplateStorageClassName(statefulSet *appsv1.StatefulSet, volumeClaimName string) (string, error) {
+	for _, volumeClaimTemplate := range statefulSet.Spec.VolumeClaimTemplates {
+		if volumeClaimTemplate.Name != volumeClaimName {
+			continue
+		}
+
+		if volumeClaimTemplate.Spec.StorageClassName == nil || *volumeClaimTemplate.Spec.StorageClassName == "" {
+			return "", fmt.Errorf("StatefulSet %s volume claim template %s does not define a StorageClass", statefulSet.Name, volumeClaimName)
+		}
+
+		return *volumeClaimTemplate.Spec.StorageClassName, nil
+	}
+
+	return "", fmt.Errorf("StatefulSet %s does not define volume claim template %s", statefulSet.Name, volumeClaimName)
 }
 
 // CreateOrUpdateResource is exported for testing

@@ -181,6 +181,8 @@ func (v *ClusterValidator) validateCluster(ctx context.Context, cluster *neo4jv1
 func (v *ClusterValidator) validateClusterUpdate(ctx context.Context, oldCluster, newCluster *neo4jv1alpha1.Neo4jEnterpriseCluster) field.ErrorList {
 	var allErrs field.ErrorList
 
+	allErrs = append(allErrs, v.storageValidator.ValidateUpdate(oldCluster, newCluster)...)
+
 	// Validate scaling resource requirements
 	if v.isScalingUp(oldCluster, newCluster) {
 		allErrs = append(allErrs, v.resourceValidator.ValidateScaling(ctx, newCluster, newCluster.Spec.Topology)...)

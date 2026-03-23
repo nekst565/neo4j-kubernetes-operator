@@ -22,12 +22,19 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
+	neo4jv1alpha1 "github.com/neo4j-partners/neo4j-kubernetes-operator/api/v1alpha1"
+	"github.com/neo4j-partners/neo4j-kubernetes-operator/internal/resources"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -197,6 +204,208 @@ func TestIsTemplateChangeSignificant(t *testing.T) {
 		significant := reconciler.isTemplateChangeSignificant(ctx, currentTemplate, desiredTemplate, sts)
 		assert.True(t, significant, "Service account changes should be considered critical")
 	})
+}
+
+func TestExpandStatefulSetPVCs(t *testing.T) {
+	scheme := runtime.NewScheme()
+	assert.NoError(t, clientgoscheme.AddToScheme(scheme))
+	assert.NoError(t, appsv1.AddToScheme(scheme))
+	assert.NoError(t, corev1.AddToScheme(scheme))
+
+	statefulSet := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo-server", Namespace: "default"},
+	}
+	pvc0 := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "data-demo-server-0", Namespace: "default"},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")},
+			},
+		},
+	}
+	pvc1 := pvc0.DeepCopy()
+	pvc1.Name = "data-demo-server-1"
+	otherPVC := pvc0.DeepCopy()
+	otherPVC.Name = "data-other-server-0"
+
+	reconciler := &Neo4jEnterpriseClusterReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(statefulSet, pvc0, pvc1, otherPVC).Build(),
+	}
+
+	expanded, err := reconciler.expandStatefulSetPVCs(context.Background(), statefulSet, resources.DataVolume, resource.MustParse("20Gi"))
+	assert.NoError(t, err)
+	assert.Equal(t, 2, expanded)
+
+	updatedPVC := &corev1.PersistentVolumeClaim{}
+	assert.NoError(t, reconciler.Get(context.Background(), client.ObjectKey{Name: "data-demo-server-0", Namespace: "default"}, updatedPVC))
+	updatedSize := updatedPVC.Spec.Resources.Requests[corev1.ResourceStorage]
+	assert.Equal(t, 0, updatedSize.Cmp(resource.MustParse("20Gi")))
+
+	unchangedPVC := &corev1.PersistentVolumeClaim{}
+	assert.NoError(t, reconciler.Get(context.Background(), client.ObjectKey{Name: "data-other-server-0", Namespace: "default"}, unchangedPVC))
+	unchangedSize := unchangedPVC.Spec.Resources.Requests[corev1.ResourceStorage]
+	assert.Equal(t, 0, unchangedSize.Cmp(resource.MustParse("10Gi")))
+}
+
+// TestExpandStatefulSetPVCs_LegacyFallbackOrdinalCheck verifies that when two cluster names
+// share a prefix (e.g. "demo" and "demo-extra") the name-prefix fallback does NOT confuse
+// PVCs from the longer-named cluster with those of the shorter-named one.
+//
+//	StatefulSet "demo-server"       → PVCs: data-demo-server-0, data-demo-server-1
+//	StatefulSet "demo-extra-server" → PVCs: data-demo-extra-server-0
+//
+// The prefix "data-demo-server-" should NOT match "data-demo-extra-server-0" because the
+// suffix "extra-server-0" is not a valid integer ordinal.
+func TestExpandStatefulSetPVCs_LegacyFallbackOrdinalCheck(t *testing.T) {
+	scheme := runtime.NewScheme()
+	assert.NoError(t, clientgoscheme.AddToScheme(scheme))
+	assert.NoError(t, corev1.AddToScheme(scheme))
+
+	// STS for "demo" cluster — no cluster label (legacy scenario)
+	demosts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo-server", Namespace: "default"},
+	}
+
+	// PVCs for "demo" cluster
+	demoPVC0 := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "data-demo-server-0", Namespace: "default"},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")},
+			},
+		},
+	}
+	demoPVC1 := demoPVC0.DeepCopy()
+	demoPVC1.Name = "data-demo-server-1"
+
+	// PVC for "demo-extra" cluster — name starts with the same prefix "data-demo-server-"
+	// followed by a non-integer fragment, so it must NOT be matched.
+	collisionPVC := demoPVC0.DeepCopy()
+	collisionPVC.Name = "data-demo-server-extra-0"
+
+	reconciler := &Neo4jEnterpriseClusterReconciler{
+		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(demosts, demoPVC0, demoPVC1, collisionPVC).Build(),
+	}
+
+	expanded, err := reconciler.expandStatefulSetPVCs(context.Background(), demosts, resources.DataVolume, resource.MustParse("20Gi"))
+	assert.NoError(t, err)
+	// Only demoPVC0 and demoPVC1 should be expanded; collisionPVC must be skipped.
+	assert.Equal(t, 2, expanded)
+
+	// collisionPVC must remain at its original size
+	unchanged := &corev1.PersistentVolumeClaim{}
+	assert.NoError(t, reconciler.Get(context.Background(), client.ObjectKey{Name: "data-demo-server-extra-0", Namespace: "default"}, unchanged))
+	unchangedSize := unchanged.Spec.Resources.Requests[corev1.ResourceStorage]
+	assert.Equal(t, 0, unchangedSize.Cmp(resource.MustParse("10Gi")))
+}
+
+func TestReconcileStatefulSetStorageExpansion(t *testing.T) {
+	scheme := runtime.NewScheme()
+	assert.NoError(t, clientgoscheme.AddToScheme(scheme))
+	assert.NoError(t, appsv1.AddToScheme(scheme))
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, storagev1.AddToScheme(scheme))
+	assert.NoError(t, neo4jv1alpha1.AddToScheme(scheme))
+
+	cluster := &neo4jv1alpha1.Neo4jEnterpriseCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default"},
+	}
+	currentStatefulSet := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo-server", Namespace: "default"},
+		Spec: appsv1.StatefulSetSpec{
+			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: resources.DataVolume},
+					Spec: corev1.PersistentVolumeClaimSpec{
+						StorageClassName: stringPtr("expandable"),
+						Resources: corev1.VolumeResourceRequirements{
+							Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")},
+						},
+					},
+				},
+			},
+		},
+	}
+	desiredStatefulSet := currentStatefulSet.DeepCopy()
+	desiredStatefulSet.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse("20Gi")
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "data-demo-server-0", Namespace: "default"},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("10Gi")},
+			},
+		},
+	}
+	storageClass := &storagev1.StorageClass{
+		ObjectMeta:           metav1.ObjectMeta{Name: "expandable"},
+		AllowVolumeExpansion: testBoolPtr(true),
+	}
+
+	reconciler := &Neo4jEnterpriseClusterReconciler{
+		Client:   fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, currentStatefulSet, pvc, storageClass).Build(),
+		Recorder: record.NewFakeRecorder(10),
+	}
+
+	expanded, err := reconciler.reconcileStatefulSetStorageExpansion(context.Background(), cluster, desiredStatefulSet, resources.DataVolume)
+	assert.NoError(t, err)
+	assert.True(t, expanded)
+
+	updatedPVC := &corev1.PersistentVolumeClaim{}
+	assert.NoError(t, reconciler.Get(context.Background(), client.ObjectKey{Name: "data-demo-server-0", Namespace: "default"}, updatedPVC))
+	updatedSize := updatedPVC.Spec.Resources.Requests[corev1.ResourceStorage]
+	assert.Equal(t, 0, updatedSize.Cmp(resource.MustParse("20Gi")))
+
+	deletedStatefulSet := &appsv1.StatefulSet{}
+	err = reconciler.Get(context.Background(), client.ObjectKey{Name: "demo-server", Namespace: "default"}, deletedStatefulSet)
+	assert.Error(t, err)
+}
+
+func TestReconcileStatefulSetStorageExpansionRejectsShrink(t *testing.T) {
+	scheme := runtime.NewScheme()
+	assert.NoError(t, clientgoscheme.AddToScheme(scheme))
+	assert.NoError(t, appsv1.AddToScheme(scheme))
+	assert.NoError(t, corev1.AddToScheme(scheme))
+	assert.NoError(t, neo4jv1alpha1.AddToScheme(scheme))
+
+	cluster := &neo4jv1alpha1.Neo4jEnterpriseCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "default"},
+	}
+	currentStatefulSet := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "demo-server", Namespace: "default"},
+		Spec: appsv1.StatefulSetSpec{
+			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: resources.DataVolume},
+					Spec: corev1.PersistentVolumeClaimSpec{
+						StorageClassName: stringPtr("expandable"),
+						Resources: corev1.VolumeResourceRequirements{
+							Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("20Gi")},
+						},
+					},
+				},
+			},
+		},
+	}
+	desiredStatefulSet := currentStatefulSet.DeepCopy()
+	desiredStatefulSet.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse("10Gi")
+
+	reconciler := &Neo4jEnterpriseClusterReconciler{
+		Client:   fake.NewClientBuilder().WithScheme(scheme).WithObjects(cluster, currentStatefulSet).Build(),
+		Recorder: record.NewFakeRecorder(10),
+	}
+
+	expanded, err := reconciler.reconcileStatefulSetStorageExpansion(context.Background(), cluster, desiredStatefulSet, resources.DataVolume)
+	assert.Error(t, err)
+	assert.False(t, expanded)
+	assert.Contains(t, err.Error(), "shrinking storage")
+}
+
+func stringPtr(value string) *string {
+	return &value
+}
+
+func testBoolPtr(value bool) *bool {
+	return &value
 }
 
 func TestHasCriticalTemplateChanges(t *testing.T) {

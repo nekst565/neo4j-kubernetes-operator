@@ -2,18 +2,21 @@ package controller
 
 // Cluster formation events
 const (
-	EventReasonClusterFormationStarted = "ClusterFormationStarted"
-	EventReasonClusterFormationFailed  = "ClusterFormationFailed"
-	EventReasonClusterReady            = "ClusterReady"
-	EventReasonTopologyWarning         = "TopologyWarning"
-	EventReasonValidationFailed        = "ValidationFailed"
-	EventReasonTopologyPlacementFailed = "TopologyPlacementFailed"
-	EventReasonTopologyPlacementCalc   = "TopologyPlacementCalculated"
-	EventReasonPropertyShardingFailed  = "PropertyShardingValidationFailed"
-	EventReasonServerRoleFailed        = "ServerRoleValidationFailed"
-	EventReasonRouteAPINotFound        = "RouteAPINotFound"
-	EventReasonMCPApocMissing          = "MCPApocMissing"
-	EventReasonReconcileFailed         = "ReconcileFailed"
+	EventReasonClusterFormationStarted   = "ClusterFormationStarted"
+	EventReasonClusterFormationFailed    = "ClusterFormationFailed"
+	EventReasonClusterReady              = "ClusterReady"
+	EventReasonStorageExpansionStarted   = "StorageExpansionStarted"
+	EventReasonStorageExpansionCompleted = "StorageExpansionCompleted"
+	EventReasonStorageExpansionFailed    = "StorageExpansionFailed"
+	EventReasonTopologyWarning           = "TopologyWarning"
+	EventReasonValidationFailed          = "ValidationFailed"
+	EventReasonTopologyPlacementFailed   = "TopologyPlacementFailed"
+	EventReasonTopologyPlacementCalc     = "TopologyPlacementCalculated"
+	EventReasonPropertyShardingFailed    = "PropertyShardingValidationFailed"
+	EventReasonServerRoleFailed          = "ServerRoleValidationFailed"
+	EventReasonRouteAPINotFound          = "RouteAPINotFound"
+	EventReasonMCPApocMissing            = "MCPApocMissing"
+	EventReasonReconcileFailed           = "ReconcileFailed"
 )
 
 // Rolling upgrade events

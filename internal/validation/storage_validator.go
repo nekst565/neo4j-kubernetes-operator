@@ -19,6 +19,7 @@ package validation
 import (
 	"regexp"
 
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	neo4jv1alpha1 "github.com/neo4j-partners/neo4j-kubernetes-operator/api/v1alpha1"
@@ -65,6 +66,29 @@ func (v *StorageValidator) Validate(cluster *neo4jv1alpha1.Neo4jEnterpriseCluste
 	return allErrs
 }
 
+// ValidateUpdate validates storage-specific changes on cluster updates.
+func (v *StorageValidator) ValidateUpdate(oldCluster, newCluster *neo4jv1alpha1.Neo4jEnterpriseCluster) field.ErrorList {
+	var allErrs field.ErrorList
+
+	allErrs = append(allErrs, v.validateStorageResize(
+		field.NewPath("spec", "storage", "size"),
+		oldCluster.Spec.Storage.Size,
+		newCluster.Spec.Storage.Size,
+	)...)
+
+	oldBackupSize := backupStorageSize(oldCluster)
+	newBackupSize := backupStorageSize(newCluster)
+	if oldBackupSize != "" || newBackupSize != "" {
+		allErrs = append(allErrs, v.validateStorageResize(
+			field.NewPath("spec", "storage", "backupStorage", "size"),
+			oldBackupSize,
+			newBackupSize,
+		)...)
+	}
+
+	return allErrs
+}
+
 // isValidStorageSize validates storage size format
 func (v *StorageValidator) isValidStorageSize(size string) bool {
 	// Simple storage size validation
@@ -73,4 +97,35 @@ func (v *StorageValidator) isValidStorageSize(size string) bool {
 		return false // Invalid regex should not happen, but handle gracefully
 	}
 	return matched
+}
+
+func (v *StorageValidator) validateStorageResize(path *field.Path, oldSize, newSize string) field.ErrorList {
+	var allErrs field.ErrorList
+
+	if oldSize == "" || newSize == "" || oldSize == newSize {
+		return allErrs
+	}
+
+	oldQuantity, oldErr := resource.ParseQuantity(oldSize)
+	newQuantity, newErr := resource.ParseQuantity(newSize)
+	if oldErr != nil || newErr != nil {
+		return allErrs
+	}
+
+	if newQuantity.Cmp(oldQuantity) < 0 {
+		allErrs = append(allErrs, field.Invalid(
+			path,
+			newSize,
+			"storage shrinking is not supported; only expansion is allowed",
+		))
+	}
+
+	return allErrs
+}
+
+func backupStorageSize(cluster *neo4jv1alpha1.Neo4jEnterpriseCluster) string {
+	if cluster.Spec.Storage.BackupStorage != nil && cluster.Spec.Storage.BackupStorage.Size != "" {
+		return cluster.Spec.Storage.BackupStorage.Size
+	}
+	return ""
 }

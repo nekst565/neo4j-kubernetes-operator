@@ -944,6 +944,18 @@ func getLabelsForEnterprise(cluster *neo4jv1alpha1.Neo4jEnterpriseCluster, role 
 	return labels
 }
 
+// getLabelsForPVC returns a minimal, stable set of labels for PVC VolumeClaimTemplates.
+func getLabelsForPVC(cluster *neo4jv1alpha1.Neo4jEnterpriseCluster, role string) map[string]string {
+	labels := map[string]string{
+		"app.kubernetes.io/name":       "neo4j",
+		"app.kubernetes.io/instance":   cluster.Name,
+		"app.kubernetes.io/managed-by": "neo4j-operator",
+		"neo4j.com/cluster":            cluster.Name,
+		"neo4j.com/role":               role,
+	}
+	return labels
+}
+
 func buildMetricsAnnotations(cluster *neo4jv1alpha1.Neo4jEnterpriseCluster) map[string]string {
 	if cluster.Spec.Monitoring == nil || !cluster.Spec.Monitoring.Enabled {
 		return nil
@@ -1176,7 +1188,8 @@ func buildBackupVolumeClaimTemplates(cluster *neo4jv1alpha1.Neo4jEnterpriseClust
 
 	pvc := corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "backup-storage",
+			Name:   "backup-storage",
+			Labels: getLabelsForPVC(cluster, "backup"),
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes: []corev1.PersistentVolumeAccessMode{
@@ -1488,7 +1501,7 @@ func buildVolumeClaimTemplatesForEnterprise(cluster *neo4jv1alpha1.Neo4jEnterpri
 		{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:   DataVolume,
-				Labels: getLabelsForEnterprise(cluster, ""),
+				Labels: getLabelsForPVC(cluster, "server"),
 			},
 			Spec: corev1.PersistentVolumeClaimSpec{
 				AccessModes: []corev1.PersistentVolumeAccessMode{

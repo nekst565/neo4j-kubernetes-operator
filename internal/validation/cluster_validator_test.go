@@ -18,6 +18,7 @@ package validation
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -154,5 +155,41 @@ func TestClusterValidator_ApplyDefaults(t *testing.T) {
 
 	if cluster.Spec.Auth == nil || cluster.Spec.Auth.Provider != "native" {
 		t.Errorf("Expected auth provider to be defaulted to 'native'")
+	}
+}
+
+func TestClusterValidator_ValidateUpdateRejectsStorageShrink(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = neo4jv1alpha1.AddToScheme(scheme)
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+	validator := NewClusterValidator(fakeClient)
+
+	oldCluster := &neo4jv1alpha1.Neo4jEnterpriseCluster{
+		Spec: neo4jv1alpha1.Neo4jEnterpriseClusterSpec{
+			Image: neo4jv1alpha1.ImageSpec{
+				Repo:       "neo4j",
+				Tag:        "5.26.0-enterprise",
+				PullPolicy: "IfNotPresent",
+			},
+			Storage: neo4jv1alpha1.StorageSpec{
+				ClassName: "fast-ssd",
+				Size:      "100Gi",
+			},
+			Topology: neo4jv1alpha1.TopologyConfiguration{
+				Servers: 4,
+			},
+		},
+	}
+	newCluster := oldCluster.DeepCopy()
+	newCluster.Spec.Storage.Size = "50Gi"
+
+	err := validator.ValidateUpdate(context.Background(), oldCluster, newCluster)
+	if err == nil {
+		t.Fatal("expected storage shrink to be rejected")
+	}
+	if got := err.Error(); got == "" || !strings.Contains(got, "storage shrinking is not supported") {
+		t.Fatalf("expected shrink validation error, got %v", err)
 	}
 }
